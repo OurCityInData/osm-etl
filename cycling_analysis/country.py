@@ -185,6 +185,23 @@ GADM_CONFIG = {
 # sidewalk) and lanes shared with buses. Same four categories as qc.DEDICATED_COLS.
 DEDICATED_PATH_CATEGORIES = ['Two-way side bike lane', 'One-way side bike lane', 'Bike lane on sidewalk', 'Bus-bike lane']
 
+# 'Population size bucket': each municipality's population falls in exactly one of these ranges. A label is the
+# range it holds; the upper bound of each range is INCLUSIVE (500 is '1-500', 1,000,000 is '200001-1M'). A blank
+# population (an unmatched municipality) is 'No data', never '0': the count is unknown, not zero.
+POPULATION_BUCKET_UPPER_BOUNDS = [0, 500, 2000, 10000, 50000, 200000, 1_000_000, float('inf')]
+POPULATION_BUCKET_LABELS = ['0', '1-500', '501-2000', '2001-10000', '10001-50000', '50001-200000', '200001-1M', '1000001+']
+POPULATION_NO_DATA_BUCKET = 'No data'
+
+
+def population_size_bucket(population: pd.Series) -> pd.Series:
+    """The bucket label for each population value. Values are rounded to whole people first (WorldPop-based
+    countries carry fractional modelled counts, so 500.4 is 500 -> '1-500'); NaN or negative -> 'No data'."""
+    pop = pd.to_numeric(population, errors='coerce').round()
+    bins = [-0.5] + POPULATION_BUCKET_UPPER_BOUNDS
+    cut = pd.cut(pop, bins=bins, labels=POPULATION_BUCKET_LABELS, right=True)
+    return cut.astype(object).where(cut.notna(), POPULATION_NO_DATA_BUCKET)
+
+
 UTM_CRS_BY_COUNTRY = {
     'spain': 'EPSG:32631', 'netherlands': 'EPSG:32631',
     'belgium': 'EPSG:32631', 'germany': 'EPSG:32632', 'denmark': 'EPSG:32632',
@@ -779,8 +796,9 @@ def run_country_analysis(country, filter_regions=None, data_dir=Path('data'),
         print(f'Municipality names: {n_fixed} of {len(summary)} taken from INE '
               f'({len(summary) - n_fixed} keep the GADM name - no INE match).')
 
-    summary.insert(6, 'Extended Cycling Path km', summary[cat_cols].sum(axis=1).round(1))
-    summary.insert(7, 'Dedicated Cycling Path km', summary[DEDICATED_PATH_CATEGORIES].sum(axis=1).round(1))
+    summary.insert(6, 'Population size bucket', population_size_bucket(summary['Population']))
+    summary.insert(7, 'Extended Cycling Path km', summary[cat_cols].sum(axis=1).round(1))
+    summary.insert(8, 'Dedicated Cycling Path km', summary[DEDICATED_PATH_CATEGORIES].sum(axis=1).round(1))
     summary = summary.sort_values(['Region', 'Extended Cycling Path km'], ascending=[True, False]).reset_index(drop=True)
 
     # GADM ID is an internal join/resume key (checkpoint resume, save_database_csv's
