@@ -181,6 +181,27 @@ GADM_CONFIG = {
 
 # UTM zone per country. EPSG:32631 covers Spain/Netherlands/Belgium/France;
 # use EPSG:32632 for Denmark/eastern Germany if you add those runs.
+# 'Dedicated Cycling Path km' = the km of these categories only: lanes built for bikes (side lanes, lanes on the
+# sidewalk) and lanes shared with buses. Same four categories as qc.DEDICATED_COLS.
+DEDICATED_PATH_CATEGORIES = ['Two-way side bike lane', 'One-way side bike lane', 'Bike lane on sidewalk', 'Bus-bike lane']
+
+# 'Population size bucket': each municipality's population falls in exactly one of these ranges. A label is the
+# range it holds; the upper bound of each range is INCLUSIVE (500 is '1-500', 1,000,000 is '200001-1M'). A blank
+# population (an unmatched municipality) is 'No data', never '0': the count is unknown, not zero.
+POPULATION_BUCKET_UPPER_BOUNDS = [0, 500, 2000, 10000, 50000, 200000, 1_000_000, float('inf')]
+POPULATION_BUCKET_LABELS = ['0', '1-500', '501-2000', '2001-10000', '10001-50000', '50001-200000', '200001-1M', '1000001+']
+POPULATION_NO_DATA_BUCKET = 'No data'
+
+
+def population_size_bucket(population: pd.Series) -> pd.Series:
+    """The bucket label for each population value. Values are rounded to whole people first (WorldPop-based
+    countries carry fractional modelled counts, so 500.4 is 500 -> '1-500'); NaN or negative -> 'No data'."""
+    pop = pd.to_numeric(population, errors='coerce').round()
+    bins = [-0.5] + POPULATION_BUCKET_UPPER_BOUNDS
+    cut = pd.cut(pop, bins=bins, labels=POPULATION_BUCKET_LABELS, right=True)
+    return cut.astype(object).where(cut.notna(), POPULATION_NO_DATA_BUCKET)
+
+
 UTM_CRS_BY_COUNTRY = {
     'spain': 'EPSG:32631', 'netherlands': 'EPSG:32631',
     'belgium': 'EPSG:32631', 'germany': 'EPSG:32632', 'denmark': 'EPSG:32632',
@@ -295,8 +316,12 @@ def save_table_png(df: pd.DataFrame, out_path: Path, title: str = None) -> None:
     col_labels = list(df.columns)
 
     def _cell(v):
-        if isinstance(v, (int, float, np.floating)):
-            return '' if pd.isna(v) else f'{v:,.1f}'
+        if v is None or v is pd.NA or (isinstance(v, (float, np.floating)) and pd.isna(v)):
+            return ''
+        if isinstance(v, (int, np.integer)) and not isinstance(v, bool):
+            return f'{v:,}'                      # whole numbers (people, days, counts) carry no decimals
+        if isinstance(v, (float, np.floating)):
+            return f'{v:,.1f}'
         return str(v)
 
     cell_text = [[_cell(v) for v in row] for row in df.itertuples(index=False)]
@@ -362,6 +387,27 @@ def slugify_column(name: str) -> str:
     name = unicodedata.normalize('NFKD', name).encode('ascii', 'ignore').decode()
     name = re.sub(r'[^a-zA-Z0-9]+', '_', name).strip('_').lower()
     return f'_{name}' if name[:1].isdigit() else name
+
+
+def round_output_numbers(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Tidy the numbers for the published tables (returns a copy):
+    - Population and the 'Days failing ...' columns are whole numbers (nullable Int64, so a blank stays
+      blank and the CSV shows 152150, not 152150.0). Fractional modelled populations (WorldPop countries)
+      are rounded to whole people.
+    - Kilometre columns, area and density are rounded to 2 decimals. Merging a split municipality sums
+      several floats, which otherwise leaves noise like 43.449999999999996.
+    """
+    out = df.copy()
+    two_decimals = ['Municipality area (km²)', 'Population density (per km²)'] + [c for c in CATEGORIES if c in out.columns]
+    for c in two_decimals:
+        if c in out.columns:
+            out[c] = pd.to_numeric(out[c], errors='coerce').round(2)
+    whole = ['Population'] + [c for c in out.columns if str(c).startswith('Days failing')]
+    for c in whole:
+        if c in out.columns:
+            out[c] = pd.to_numeric(out[c], errors='coerce').round().astype('Int64')
+    return out
 
 
 def save_database_csv(summary: pd.DataFrame, out_path: Path, *,
@@ -775,8 +821,11 @@ def run_country_analysis(country, filter_regions=None, data_dir=Path('data'),
         print(f'Municipality names: {n_fixed} of {len(summary)} taken from INE '
               f'({len(summary) - n_fixed} keep the GADM name - no INE match).')
 
-    summary.insert(6, 'Total Cycling Path km', summary[cat_cols].sum(axis=1).round(1))
-    summary = summary.sort_values(['Region', 'Total Cycling Path km'], ascending=[True, False]).reset_index(drop=True)
+    summary.insert(6, 'Population size bucket', population_size_bucket(summary['Population']))
+    summary.insert(7, 'Extended Cycling Path km', summary[cat_cols].sum(axis=1).round(1))
+    summary.insert(8, 'Dedicated Cycling Path km', summary[DEDICATED_PATH_CATEGORIES].sum(axis=1).round(1))
+    summary = summary.sort_values(['Region', 'Extended Cycling Path km'], ascending=[True, False]).reset_index(drop=True)
+    summary = round_output_numbers(summary)
 
     # GADM ID is an internal join/resume key (checkpoint resume, save_database_csv's
     # gadm_id), not something a human reader of the CSV/PNG table needs to see -
