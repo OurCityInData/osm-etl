@@ -13,7 +13,8 @@ import pandas as pd
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from cycling_analysis.area_classification import CATEGORIES
-from cycling_analysis.country import DEDICATED_PATH_CATEGORIES, population_size_bucket, slugify_column
+from cycling_analysis.country import (DEDICATED_PATH_CATEGORIES, population_size_bucket, round_output_numbers,
+                                      save_table_png, slugify_column)
 
 
 def test_slugify_column_basic_words():
@@ -80,3 +81,49 @@ def test_population_size_bucket_keeps_the_index_and_does_not_mutate_input():
 
 def test_population_size_bucket_column_slug():
     assert slugify_column('Population size bucket') == 'population_size_bucket'
+
+
+def _frame():
+    return pd.DataFrame({
+        'Region': ['R', 'R'], 'Municipality': ['A', 'B'],
+        'Municipality area (km²)': [80.12000000000001, 152.789], 'Population': [152150.0, np.nan],
+        'Population density (per km²)': [1899.034, np.nan], 'Greenway': [43.449999999999996, 0.0],
+        'Days failing WHO NO2 guideline': [195.0, np.nan], 'Extended Cycling Path km': [600.8, 1.2]})
+
+
+def test_round_output_numbers_makes_people_and_days_whole_and_rounds_km_noise():
+    out = round_output_numbers(_frame())
+
+    assert out['Population'].tolist()[0] == 152150 and pd.isna(out['Population'].iloc[1])
+    assert str(out['Population'].dtype) == 'Int64' and str(out['Days failing WHO NO2 guideline'].dtype) == 'Int64'
+    assert out['Greenway'].tolist() == [43.45, 0.0]
+    assert out['Municipality area (km²)'].tolist() == [80.12, 152.79]
+    assert out['Population density (per km²)'].iloc[0] == 1899.03
+    assert out['Extended Cycling Path km'].tolist() == [600.8, 1.2]       # left as computed (1 decimal)
+
+
+def test_round_output_numbers_rounds_fractional_worldpop_people_and_does_not_mutate():
+    df = pd.DataFrame({'Population': [1075.827148, 54928.5]})
+    before = df.copy()
+
+    out = round_output_numbers(df)
+
+    assert out['Population'].tolist() == [1076, 54928]                    # banker's rounding on .5, whole people either way
+    pd.testing.assert_frame_equal(df, before)
+
+
+def test_csv_shows_whole_people_without_a_trailing_dot_zero(tmp_path):
+    out = round_output_numbers(_frame())
+    path = tmp_path / 'x.csv'
+
+    out.to_csv(path, index=False)
+
+    lines = path.read_text().splitlines()
+    assert ',152150,' in lines[1] and '152150.0' not in lines[1]
+    assert lines[2].split(',')[3] == ''                                    # blank population stays blank
+
+
+def test_save_table_png_handles_nullable_ints_without_error(tmp_path):
+    save_table_png(round_output_numbers(_frame()), tmp_path / 't.png')
+
+    assert (tmp_path / 't.png').stat().st_size > 0
