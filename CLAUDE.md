@@ -47,7 +47,18 @@ admin_level=7 boundaries, joined on `ref:ine` = GADM `CC_2` (`osm_population.py`
 municipalities tagged 2011. WorldPop was unreachable. Names are GADM's (spaces stripped).
 Lisbon city exceeds the default 30,000-segment limit and is skipped unless run with `--max-segments 80000`.
 
-Air-quality columns are blank.
+**Air quality** (added 2026-12-17) uses EEA's verified 2025 data (Spain's existing figures came from the
+unverified feed, so the two are not strictly like for like). `fetch_eea_measurements()` takes verified data first,
+falls back to the up-to-date feed, never caches an empty result, and uses any cached file before downloading.
+Portugal's zone file needs two corrections (`pollution.py`): `OVERLAY_ZONE_PREFIXES` drops the PT8/PT9 zones laid
+over the regional ones (two span the whole country, so every municipality got identical day counts), and
+`MIN_ZONE_SHARE` ignores zones covering under 5% of a municipality (border slivers). Which pollutants the dropped
+zones are meant for is not in the file; the choice rests on geometry (the 17 PT1-PT5 zones tile the mainland).
+PM2.5 is blank where a zone has no PM2.5 monitor (54 medians, 71 day counts). Stations PT07002-PT07004 have 2025
+readings but no location in EEA's station list, so they are left out.
+
+**Spain's zone layer also overlaps** (224 zones summing to ~4.5x the country's area) and has NOT been checked or
+corrected: its day counts and zone-estimated medians may include far-away stations.
 
 ## Git workflow
 
@@ -136,9 +147,9 @@ Verified (2026-11, live GADM × `pobmun25.xlsx`): of the 54 duplicated names, 48
 
 **How the name aliases were chosen (2026-11)**: `GADM_TO_INE_NAME_ALIASES` now holds 118 entries (Palma and Els Alamús, 73 from the first pass that place 458,619 people, and 43 from a second pass on 2026-11-17 that place 77,919 more). Candidates came from comparing every unplaced INE municipality with the unmatched GADM rows in the SAME province and were accepted only if (a) the pair was each other's best match with a clear margin (score ≥ 0.80, ≥ 0.10 ahead of the runner-up) or a well-known name variant (`Maó`/`Mahón`, `Estella-Lizarra`/`Estella`, `La Ràpita`/`Sant Carles de la Ràpita`, `La Aldea de San Nicolás`/`San Nicolás de Tolentino` ...), AND (b) the GADM polygon's centroid sits where the real town is (checked within ~0.3°), AND (c) the implied density was plausible. Excluded on purpose: INE mergers whose old halves GADM still lists separately, and look-alike pairs that may be different towns. Each alias maps a GADM key to an INE key that must resolve to exactly one INE code; `tests/test_ine.py::test_every_alias_resolves_to_exactly_one_ine_municipality` enforces this against the cached GADM/INE files (skipped when they are absent) so a typo cannot silently break one. To add more: re-run the same comparison and verify each pair by location before adding it. **Second pass (2026-11-17)** used OSM place nodes (`osmium tags-filter n/place=...` on the regional PBFs) as the location evidence: a pair was accepted only if a place node carrying the INE name (or the old/regional name of the same town) sits inside the GADM polygon, the INE name is a rename/regional/longer form of the GADM name, and the implied density was plausible. Two new mechanisms came out of it: (1) **mergers** - INE's `Cerdedo-Cotobade` and `Oza-Cesuras` are one municipality that GADM still draws as two polygons; BOTH GADM names are aliased to the same INE name (declared in `MERGED_ALIAS_TARGETS`, which the guard test allows to repeat), and the existing piece machinery puts the population on the larger polygon and folds the two into one row. This corrects the earlier decision not to alias them (aliasing only ONE half was the problem, not aliasing both). (2) **cross-province aliases** - an alias value may be a `(province_key, name_key)` tuple for the two cases where GADM and INE file a town under different provinces: `Urduña/Orduña` (GADM Álava, INE Bizkaia, 4,247 people) and `Petilla de Aragón` (GADM Zaragoza, INE Navarra, 29 people); the row stays in GADM's region.
 
-### Pollution columns (Spain only)
+### Pollution columns (Spain and Portugal; written for Spain)
 
-`cycling_analysis/pollution.py` implements all 10 columns from `pollution_columns_plan.md` and is wired into `run_country_analysis()` (Spain only — see `POLLUTION_COUNTRIES` in `country.py`; every other country gets blank/NaN columns 1-10, same as a Spanish municipality with 0 stations/zone match):
+`cycling_analysis/pollution.py` implements all 10 columns from `pollution_columns_plan.md` and is wired into `run_country_analysis()` (Spain and Portugal — see `POLLUTION_COUNTRIES` in `country.py`; every other country gets blank/NaN columns 1-10, same as a Spanish municipality with 0 stations/zone match):
 - **Columns 1-4** (`estimate_own_pollution_stats()`): PM2.5/PM10/NO2 median annual µg/m³ + station count. `Station count` is always the literal count of stations physically inside the municipality (`compute_own_station_pollution_stats()`, unchanged by the rest of this paragraph). The 3 median values themselves have a **3-tier fallback**, since most municipalities have no station of their own (in a real La Rioja run, only 5/177) — own-station pooled median first; if blank, a zone-pooled median next (every station in the municipality's EEA zone(s), reusing the same zone-matching machinery as columns 5-6 — this alone fills ~100% of remaining blanks in practice); if the zone itself has zero stations for that pollutant (rare), a nearest-station pooled median last (`find_nearest_stations()`, k=3, capped at 50km). All 3 tiers use the same "pool daily values, take one median" statistic (`pooled_median()`) — deliberately consistent with the rest of the table's methodology, not a distance-weighted mean for the fallback tiers. **Inferred values are not flagged as such anywhere in the output** — a deliberate choice (confirmed with the user), not an oversight, so don't assume every value in these 3 columns is a direct station reading.
 - **Columns 5-6** (`compute_zone_pollution_stats()`): 6 zone-based legal/guideline exceedance-day counts (Spain/EU + WHO, per pollutant) — "worst station in the municipality's zone(s) governs" (`LEGAL_COMPLIANCE_COLUMNS`), matching `pollution_columns_plan.md` §3-4.
 

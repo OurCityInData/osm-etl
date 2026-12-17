@@ -332,3 +332,78 @@ def test_estimate_own_pollution_stats_blank_when_nothing_in_range():
         max_distance_km=50,
     )
     assert math.isnan(stats['PM10 median annual (µg/m³)'])
+
+
+from cycling_analysis import pollution  # noqa: E402
+
+# --- fetch_eea_measurements: which dataset is used and what gets cached ---
+
+def _readings():
+    return pd.DataFrame({
+        'Samplingpoint': ['PT/a'], 'Start': pd.to_datetime(['2025-01-01']), 'Value': [1.0],
+    })
+
+
+def _fake_download(monkeypatch, datasets_with_data):
+    calls = []
+
+    def fake(country, pollutant, year, dataset):
+        calls.append(dataset)
+        return _readings() if dataset in datasets_with_data else _readings().iloc[0:0]
+
+    monkeypatch.setattr(pollution, '_download_eea_measurements', fake)
+    return calls
+
+
+def test_measurements_prefer_verified_data(monkeypatch, tmp_path):
+    calls = _fake_download(monkeypatch, {pollution.DATASET_VERIFIED, pollution.DATASET_UTD})
+    assert len(pollution.fetch_eea_measurements('PT', 'PM2.5', 2025, tmp_path)) == 1
+    assert calls == [pollution.DATASET_VERIFIED]
+
+
+def test_measurements_fall_back_to_up_to_date_feed(monkeypatch, tmp_path):
+    calls = _fake_download(monkeypatch, {pollution.DATASET_UTD})
+    assert len(pollution.fetch_eea_measurements('PT', 'PM2.5', 2026, tmp_path)) == 1
+    assert calls == [pollution.DATASET_VERIFIED, pollution.DATASET_UTD]
+
+
+def test_empty_measurements_are_not_cached(monkeypatch, tmp_path):
+    _fake_download(monkeypatch, set())
+    assert pollution.fetch_eea_measurements('PT', 'PM2.5', 2025, tmp_path).empty
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_cached_up_to_date_file_is_used_without_downloading(monkeypatch, tmp_path):
+    _readings().to_parquet(tmp_path / 'eea_measurements_ES_PM25_2025_ds1.parquet')
+    calls = _fake_download(monkeypatch, {pollution.DATASET_VERIFIED})
+    assert len(pollution.fetch_eea_measurements('ES', 'PM2.5', 2025, tmp_path)) == 1
+    assert calls == []
+
+
+from shapely.geometry import box  # noqa: E402
+
+# --- Portugal's zone file: overlay zones and border slivers ---
+
+def _zones(*boxes):
+    return gpd.GeoDataFrame(
+        {'zone_id': [name for name, _ in boxes]},
+        geometry=[box(*bounds) for _, bounds in boxes], crs='EPSG:4326',
+    )
+
+
+def test_drop_overlay_zones_only_for_listed_countries():
+    zones = _zones(('ZON-PT1004', (0, 0, 1, 1)), ('ZON-PT8003', (0, 0, 9, 9)), ('ZON-PT9000', (0, 0, 9, 9)))
+    assert pollution.drop_overlay_zones(zones, 'PT')['zone_id'].tolist() == ['ZON-PT1004']
+    assert len(pollution.drop_overlay_zones(zones, 'ES')) == 3
+
+
+def test_zone_matching_ignores_slivers_when_asked():
+    zones = _zones(('main', (0, 0, 0.99, 1)), ('sliver', (0.99, 0, 2, 1)))
+    municipality = box(0, 0, 1, 1)
+    assert pollution.match_municipality_to_zones(zones, municipality) == ['main', 'sliver']
+    assert pollution.match_municipality_to_zones(zones, municipality, 0.05) == ['main']
+
+
+def test_zone_matching_falls_back_to_the_largest_overlap():
+    zones = _zones(('a', (0, 0, 0.03, 1)), ('b', (0.99, 0, 2, 1)))
+    assert pollution.match_municipality_to_zones(zones, box(0, 0, 1, 1), 0.05) == ['a']

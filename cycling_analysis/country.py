@@ -51,6 +51,7 @@ from .bike_amenities import (
     compute_bike_amenity_stats,
 )
 from .pollution import (
+    MIN_ZONE_SHARE,
     POLLUTION_COLUMNS,
     compute_daily_max_hourly,
     compute_daily_means,
@@ -75,10 +76,9 @@ from .osm_population import (
 )
 from .municipalities import EXTRA_COLUMNS, apply_ine_names, merge_municipality_pieces
 
-# pollution.py is Spain-only for now (see CLAUDE.md's Known gaps) - every
-# other country gets blank/NaN columns 1-10, same as a Spanish municipality
-# with 0 stations.
-POLLUTION_COUNTRIES = {'spain': 'ES'}
+# Countries with air-quality columns (see CLAUDE.md) - every other country gets
+# blank/NaN columns 1-10, same as a Spanish municipality with 0 stations.
+POLLUTION_COUNTRIES = {'spain': 'ES', 'portugal': 'PT'}
 
 # Spain uses INE's official Padrón (ine.py) instead of the WorldPop raster
 # (population.py) that every other configured country uses - see ine.py's
@@ -704,7 +704,8 @@ def run_country_analysis(country, filter_regions=None, data_dir=Path('data'),
             # below, so they run (and are included) even if that fails.
             if pollution_country_code:
                 muni_stations = match_stations_to_municipality(station_gdf, muni_row['geometry'])
-                zone_ids = match_municipality_to_zones(zones_gdf, muni_row['geometry'])
+                zone_ids = match_municipality_to_zones(
+                    zones_gdf, muni_row['geometry'], MIN_ZONE_SHARE.get(pollution_country_code, 0.0))
                 own_station_stats = estimate_own_pollution_stats(
                     muni_stations, zone_ids, zone_stations_gdf, daily_means_by_pollutant,
                     station_gdf_utm, muni_row['centroid_utm'],
