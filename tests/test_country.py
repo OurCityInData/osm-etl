@@ -13,7 +13,7 @@ import pandas as pd
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from cycling_analysis.area_classification import CATEGORIES
-from cycling_analysis.country import (DEDICATED_PATH_CATEGORIES, population_size_bucket, round_output_numbers,
+from cycling_analysis.country import (DEDICATED_PATH_CATEGORIES, EXTENDED_PATH_CATEGORIES, population_size_bucket, round_output_numbers,
                                       save_table_png, slugify_column)
 
 
@@ -39,8 +39,12 @@ def test_slugify_column_is_idempotent():
     assert slugify_column(once) == once
 
 
-def test_dedicated_path_categories_are_the_four_requested_and_real_categories():
-    assert DEDICATED_PATH_CATEGORIES == ['Two-way side bike lane', 'One-way side bike lane',
+def test_extended_path_categories_leave_out_only_mixed_traffic():
+    assert EXTENDED_PATH_CATEGORIES == [c for c in CATEGORIES if c != 'Mixed traffic road']
+
+
+def test_dedicated_path_categories_are_the_five_requested_and_real_categories():
+    assert DEDICATED_PATH_CATEGORIES == ['Greenway', 'Two-way side bike lane', 'One-way side bike lane',
                                          'Bike lane on sidewalk', 'Bus-bike lane']
     assert set(DEDICATED_PATH_CATEGORIES) <= set(CATEGORIES)
 

@@ -213,9 +213,16 @@ GADM_CONFIG = {
 
 # UTM zone per country. EPSG:32631 covers Spain/Netherlands/Belgium/France;
 # use EPSG:32632 for Denmark/eastern Germany if you add those runs.
-# 'Dedicated Cycling Path km' = the km of these categories only: lanes built for bikes (side lanes, lanes on the
-# sidewalk) and lanes shared with buses. Same four categories as qc.DEDICATED_COLS.
-DEDICATED_PATH_CATEGORIES = ['Two-way side bike lane', 'One-way side bike lane', 'Bike lane on sidewalk', 'Bus-bike lane']
+# 'Extended Cycling Path km' = the km of these categories: every one except mixed traffic roads.
+# (Contraflow lanes are counted inside 'Two-way side bike lane', so they are included.)
+EXTENDED_PATH_CATEGORIES = ['Greenway', 'Two-way side bike lane', 'One-way side bike lane', 'Bike lane on sidewalk',
+                            'Bus-bike lane', 'Pacified zone at 10 km/h', 'Pacified street at 20 km/h', 'Shared street at 30 km/h',
+                            'Service road', '2-1 road']
+# 'Dedicated Cycling Path km' = the km of these categories only: greenways, lanes built for bikes (side lanes,
+# lanes on the sidewalk) and lanes shared with buses. 'Greenway' includes unpaved tracks, farm tracks among them.
+# qc.DEDICATED_COLS is the same list without greenways.
+DEDICATED_PATH_CATEGORIES = ['Greenway', 'Two-way side bike lane', 'One-way side bike lane',
+                             'Bike lane on sidewalk', 'Bus-bike lane']
 
 # 'Population size bucket': each municipality's population falls in exactly one of these ranges. A label is the
 # range it holds; the upper bound of each range is INCLUSIVE (500 is '1-500', 1,000,000 is '200001-1M'). A blank
@@ -862,7 +869,7 @@ def run_country_analysis(country, filter_regions=None, data_dir=Path('data'),
               f'({len(summary) - n_fixed} keep the GADM name - no INE match).')
 
     summary.insert(6, 'Population size bucket', population_size_bucket(summary['Population']))
-    summary.insert(7, 'Extended Cycling Path km', summary[cat_cols].sum(axis=1).round(1))
+    summary.insert(7, 'Extended Cycling Path km', summary[EXTENDED_PATH_CATEGORIES].sum(axis=1).round(1))
     summary.insert(8, 'Dedicated Cycling Path km', summary[DEDICATED_PATH_CATEGORIES].sum(axis=1).round(1))
     summary = summary.sort_values(['Region', 'Extended Cycling Path km'], ascending=[True, False]).reset_index(drop=True)
     summary = round_output_numbers(summary)
