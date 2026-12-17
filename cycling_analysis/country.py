@@ -51,6 +51,7 @@ from .bike_amenities import (
     compute_bike_amenity_stats,
 )
 from .pollution import (
+    MIN_ZONE_SHARE,
     POLLUTION_COLUMNS,
     compute_daily_max_hourly,
     compute_daily_means,
@@ -69,18 +70,25 @@ from .population import (
     fetch_population_raster,
 )
 from .ine import fetch_ine_population, match_ine_to_gadm
-from .municipalities import merge_municipality_pieces
+from .osm_population import (
+    match_osm_population,
+    read_osm_population,
+)
+from .municipalities import EXTRA_COLUMNS, apply_ine_names, merge_municipality_pieces
 
-# pollution.py is Spain-only for now (see CLAUDE.md's Known gaps) - every
-# other country gets blank/NaN columns 1-10, same as a Spanish municipality
-# with 0 stations.
-POLLUTION_COUNTRIES = {'spain': 'ES'}
+# Countries with air-quality columns (see CLAUDE.md) - every other country gets
+# blank/NaN columns 1-10, same as a Spanish municipality with 0 stations.
+POLLUTION_COUNTRIES = {'spain': 'ES', 'portugal': 'PT'}
 
 # Spain uses INE's official Padrón (ine.py) instead of the WorldPop raster
 # (population.py) that every other configured country uses - see ine.py's
 # module docstring for why this can't just be "the population source" for
 # all 5 countries the way population.py's docstring originally described.
 INE_POPULATION_COUNTRIES = {'spain'}
+
+# Portugal reads population from the municipality boundaries in its OSM extract
+# (osm_population.py).
+OSM_POPULATION_COUNTRIES = {'portugal'}
 
 # ── Sub-region PBF sources ───────────────────────────────────────────────────
 # Each entry: (sub_region_name, geofabrik_url). sub_region_name must match the
@@ -160,15 +168,38 @@ REGIONS = {
         ('Sjælland',    'https://download.geofabrik.de/europe/denmark/sjaelland-latest.osm.pbf'),
         ('Hovedstaden', 'https://download.geofabrik.de/europe/denmark/hovedstaden-latest.osm.pbf'),
     ],
+    # Mainland districts only: Azores and Madeira need other UTM zones. Geofabrik
+    # has no Portuguese sub-regions, so URLs are None (see COUNTRY_PBFS).
+    'portugal': [
+        ('Aveiro', None),
+        ('Beja', None),
+        ('Braga', None),
+        ('Bragança', None),
+        ('Castelo Branco', None),
+        ('Coimbra', None),
+        ('Évora', None),
+        ('Faro', None),
+        ('Guarda', None),
+        ('Leiria', None),
+        ('Lisboa', None),
+        ('Portalegre', None),
+        ('Porto', None),
+        ('Santarém', None),
+        ('Setúbal', None),
+        ('Viana do Castelo', None),
+        ('Vila Real', None),
+        ('Viseu', None),
+    ],
 }
 
 COUNTRY_PBFS = {
     'belgium': 'https://download.geofabrik.de/europe/belgium-latest.osm.pbf',
+    'portugal': 'https://download.geofabrik.de/europe/portugal-latest.osm.pbf',
 }
 
 GADM_CODES = {
     'spain': 'ESP', 'netherlands': 'NLD', 'germany': 'DEU',
-    'belgium': 'BEL', 'denmark': 'DNK',
+    'belgium': 'BEL', 'denmark': 'DNK', 'portugal': 'PRT',
 }
 
 GADM_CONFIG = {
@@ -177,13 +208,43 @@ GADM_CONFIG = {
     'germany':     {'level': 2, 'province_col': 'NAME_1', 'muni_col': 'NAME_2'},
     'belgium':     {'level': 4, 'province_col': 'NAME_2', 'muni_col': 'NAME_4'},
     'denmark':     {'level': 2, 'province_col': 'NAME_1', 'muni_col': 'NAME_2'},
+    'portugal':    {'level': 2, 'province_col': 'NAME_1', 'muni_col': 'NAME_2'},  # NAME_1 = district
 }
 
 # UTM zone per country. EPSG:32631 covers Spain/Netherlands/Belgium/France;
 # use EPSG:32632 for Denmark/eastern Germany if you add those runs.
+# 'Extended Cycling Path km' = the km of these categories: every one except mixed traffic roads.
+# (Contraflow lanes are counted inside 'Two-way side bike lane', so they are included.)
+EXTENDED_PATH_CATEGORIES = ['Greenway', 'Two-way side bike lane', 'One-way side bike lane', 'Bike lane on sidewalk',
+                            'Bus-bike lane', 'Pacified zone at 10 km/h', 'Pacified street at 20 km/h', 'Shared street at 30 km/h',
+                            'Service road', '2-1 road']
+# 'Dedicated Cycling Path km' = the km of these categories only: greenways, lanes built for bikes (side lanes,
+# lanes on the sidewalk) and lanes shared with buses. 'Greenway' includes unpaved tracks, farm tracks among them.
+# qc.DEDICATED_COLS is the same list without greenways.
+DEDICATED_PATH_CATEGORIES = ['Greenway', 'Two-way side bike lane', 'One-way side bike lane',
+                             'Bike lane on sidewalk', 'Bus-bike lane']
+
+# 'Population size bucket': each municipality's population falls in exactly one of these ranges. A label is the
+# range it holds; the upper bound of each range is INCLUSIVE (500 is '1-500', 1,000,000 is '200001-1M'). A blank
+# population (an unmatched municipality) is 'No data', never '0': the count is unknown, not zero.
+POPULATION_BUCKET_UPPER_BOUNDS = [0, 500, 2000, 10000, 50000, 200000, 1_000_000, float('inf')]
+POPULATION_BUCKET_LABELS = ['0', '1-500', '501-2000', '2001-10000', '10001-50000', '50001-200000', '200001-1M', '1000001+']
+POPULATION_NO_DATA_BUCKET = 'No data'
+
+
+def population_size_bucket(population: pd.Series) -> pd.Series:
+    """The bucket label for each population value. Values are rounded to whole people first (WorldPop-based
+    countries carry fractional modelled counts, so 500.4 is 500 -> '1-500'); NaN or negative -> 'No data'."""
+    pop = pd.to_numeric(population, errors='coerce').round()
+    bins = [-0.5] + POPULATION_BUCKET_UPPER_BOUNDS
+    cut = pd.cut(pop, bins=bins, labels=POPULATION_BUCKET_LABELS, right=True)
+    return cut.astype(object).where(cut.notna(), POPULATION_NO_DATA_BUCKET)
+
+
 UTM_CRS_BY_COUNTRY = {
     'spain': 'EPSG:32631', 'netherlands': 'EPSG:32631',
     'belgium': 'EPSG:32631', 'germany': 'EPSG:32632', 'denmark': 'EPSG:32632',
+    'portugal': 'EPSG:32629',  # mainland
 }
 
 MAX_SEGMENTS = 30_000
@@ -295,8 +356,12 @@ def save_table_png(df: pd.DataFrame, out_path: Path, title: str = None) -> None:
     col_labels = list(df.columns)
 
     def _cell(v):
-        if isinstance(v, (int, float, np.floating)):
-            return '' if pd.isna(v) else f'{v:,.1f}'
+        if v is None or v is pd.NA or (isinstance(v, (float, np.floating)) and pd.isna(v)):
+            return ''
+        if isinstance(v, (int, np.integer)) and not isinstance(v, bool):
+            return f'{v:,}'                      # whole numbers (people, days, counts) carry no decimals
+        if isinstance(v, (float, np.floating)):
+            return f'{v:,.1f}'
         return str(v)
 
     cell_text = [[_cell(v) for v in row] for row in df.itertuples(index=False)]
@@ -362,6 +427,27 @@ def slugify_column(name: str) -> str:
     name = unicodedata.normalize('NFKD', name).encode('ascii', 'ignore').decode()
     name = re.sub(r'[^a-zA-Z0-9]+', '_', name).strip('_').lower()
     return f'_{name}' if name[:1].isdigit() else name
+
+
+def round_output_numbers(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Tidy the numbers for the published tables (returns a copy):
+    - Population and the 'Days failing ...' columns are whole numbers (nullable Int64, so a blank stays
+      blank and the CSV shows 152150, not 152150.0). Fractional modelled populations (WorldPop countries)
+      are rounded to whole people.
+    - Kilometre columns, area and density are rounded to 2 decimals. Merging a split municipality sums
+      several floats, which otherwise leaves noise like 43.449999999999996.
+    """
+    out = df.copy()
+    two_decimals = ['Municipality area (km²)', 'Population density (per km²)'] + [c for c in CATEGORIES if c in out.columns]
+    for c in two_decimals:
+        if c in out.columns:
+            out[c] = pd.to_numeric(out[c], errors='coerce').round(2)
+    whole = ['Population'] + [c for c in out.columns if str(c).startswith('Days failing')]
+    for c in whole:
+        if c in out.columns:
+            out[c] = pd.to_numeric(out[c], errors='coerce').round().astype('Int64')
+    return out
 
 
 def save_database_csv(summary: pd.DataFrame, out_path: Path, *,
@@ -464,10 +550,17 @@ def run_country_analysis(country, filter_regions=None, data_dir=Path('data'),
     # INE_POPULATION_COUNTRIES above). Both paths compute once per country/
     # run, before the per-municipality loop, same "computed in bulk" shape
     # as area_km2 above rather than per-row like the pollution columns.
+    ine_df = None
     if country in INE_POPULATION_COUNTRIES:
         print(f'Fetching INE population data ({population_year}) ...')
         ine_df = fetch_ine_population(population_year, data_dir)
         municipalities_gdf = match_ine_to_gadm(municipalities_gdf, ine_df)
+    elif country in OSM_POPULATION_COUNTRIES:
+        if not country_pbf_path.exists():
+            print(f'Downloading {country_pbf_path.name} ...')
+            download_pbf(COUNTRY_PBFS[country], country_pbf_path)
+        print('Reading population from the OSM municipality boundaries ...')
+        municipalities_gdf = match_osm_population(municipalities_gdf, read_osm_population(country_pbf_path))
     else:
         print('Fetching WorldPop population raster ...')
         population_raster_path = fetch_population_raster(GADM_CODES[country], data_dir)
@@ -618,7 +711,8 @@ def run_country_analysis(country, filter_regions=None, data_dir=Path('data'),
             # below, so they run (and are included) even if that fails.
             if pollution_country_code:
                 muni_stations = match_stations_to_municipality(station_gdf, muni_row['geometry'])
-                zone_ids = match_municipality_to_zones(zones_gdf, muni_row['geometry'])
+                zone_ids = match_municipality_to_zones(
+                    zones_gdf, muni_row['geometry'], MIN_ZONE_SHARE.get(pollution_country_code, 0.0))
                 own_station_stats = estimate_own_pollution_stats(
                     muni_stations, zone_ids, zone_stations_gdf, daily_means_by_pollutant,
                     station_gdf_utm, muni_row['centroid_utm'],
@@ -767,17 +861,26 @@ def run_country_analysis(country, filter_regions=None, data_dir=Path('data'),
         if len(summary) < n_polygons:
             print(f'Merged {n_polygons - len(summary)} extra polygon pieces into their municipalities '
                   f'({n_polygons} polygon rows -> {len(summary)} municipalities).')
+        # GADM strips spaces from many Spanish names ('PalmadeMallorca'); use INE's
+        # reading-order name wherever the row has an INE code (see municipalities.py).
+        summary = apply_ine_names(summary, ine_df)
+        n_fixed = int((summary['Name source'] == 'ine').sum())
+        print(f'Municipality names: {n_fixed} of {len(summary)} taken from INE '
+              f'({len(summary) - n_fixed} keep the GADM name - no INE match).')
 
-    summary.insert(6, 'Total Cycling Path km', summary[cat_cols].sum(axis=1).round(1))
-    summary = summary.sort_values(['Region', 'Total Cycling Path km'], ascending=[True, False]).reset_index(drop=True)
+    summary.insert(6, 'Population size bucket', population_size_bucket(summary['Population']))
+    summary.insert(7, 'Extended Cycling Path km', summary[EXTENDED_PATH_CATEGORIES].sum(axis=1).round(1))
+    summary.insert(8, 'Dedicated Cycling Path km', summary[DEDICATED_PATH_CATEGORIES].sum(axis=1).round(1))
+    summary = summary.sort_values(['Region', 'Extended Cycling Path km'], ascending=[True, False]).reset_index(drop=True)
+    summary = round_output_numbers(summary)
 
     # GADM ID is an internal join/resume key (checkpoint resume, save_database_csv's
     # gadm_id), not something a human reader of the CSV/PNG table needs to see -
     # dropped from the human-facing outputs only; `summary` (with GADM ID intact)
     # is still what's returned and what save_database_csv() gets below.
-    # The merge bookkeeping columns (INE code, GADM IDs, Parts) are internal too
-    # and only go to the database CSV.
-    display_summary = summary.drop(columns=[c for c in ['GADM ID', 'INE code', 'GADM IDs', 'Parts']
+    # The merge/naming bookkeeping columns (INE code, GADM IDs, Parts, GADM name,
+    # Name source) are internal too and only go to the database CSV.
+    display_summary = summary.drop(columns=[c for c in ['GADM ID'] + EXTRA_COLUMNS
                                             if c in summary.columns])
 
     out_path = f'{run_name}_cycling_by_municipality.csv'

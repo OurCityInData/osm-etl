@@ -48,6 +48,7 @@ EU file again.
 """
 
 import io
+import time
 import zipfile
 from pathlib import Path
 
@@ -73,6 +74,7 @@ POLLUTANT_URI_CODES = {
 }
 
 DATASET_UTD = 1  # Unverified, continuously-transmitted Up-To-Date/E2a data
+DATASET_VERIFIED = 2  # Verified E1a data, published the year after it was measured
 
 # discomap.eea.europa.eu returns 403 for requests's default User-Agent string
 # (verified 2026-07) - harmless browser-like UA works fine.
@@ -171,6 +173,24 @@ def fetch_eea_stations(country: str, data_dir: Path) -> gpd.GeoDataFrame:
     return gdf
 
 
+# Zone layers laid over the ordinary regional zones. Portugal's file has two that
+# span the whole country (checked 2026-12), so every station would count for every
+# municipality. What is left (PT1-PT5) tiles the mainland with no overlap. The file
+# does not say which pollutants each zone is for, so this rests on the geometry.
+OVERLAY_ZONE_PREFIXES = {'PT': ('ZON-PT8', 'ZON-PT9')}
+
+# Share of a municipality a zone must cover to count, where zone and municipal
+# borders are drawn differently enough to leave slivers. 0 = any touch counts.
+MIN_ZONE_SHARE = {'PT': 0.05}
+
+
+def drop_overlay_zones(zones_gdf: gpd.GeoDataFrame, country: str) -> gpd.GeoDataFrame:
+    prefixes = OVERLAY_ZONE_PREFIXES.get(country)
+    if not prefixes:
+        return zones_gdf
+    return zones_gdf[~zones_gdf['zone_id'].str.startswith(prefixes)].reset_index(drop=True)
+
+
 def match_stations_to_municipality(stations_gdf: gpd.GeoDataFrame, municipality_polygon) -> gpd.GeoDataFrame:
     """Point-in-polygon match. Both geometries must be in EPSG:4326 (GADM's native CRS)."""
     return stations_gdf[stations_gdf.within(municipality_polygon)]
@@ -191,7 +211,7 @@ def fetch_zone_geometries(country: str, data_dir: Path) -> gpd.GeoDataFrame:
     data_dir.mkdir(exist_ok=True, parents=True)
     cache = data_dir / f'eea_zones_{country}.geojson'
     if cache.exists():
-        return gpd.read_file(cache)
+        return drop_overlay_zones(gpd.read_file(cache), country)
 
     zip_path = data_dir / 'AQZoneGeometries_GeojsonFiles.zip'
     if not zip_path.exists():
@@ -216,7 +236,7 @@ def fetch_zone_geometries(country: str, data_dir: Path) -> gpd.GeoDataFrame:
         {'zone_id': zone_ids}, geometry=geoms, crs='EPSG:3857'
     ).to_crs('EPSG:4326')
     gdf.to_file(cache, driver='GeoJSON')
-    return gdf
+    return drop_overlay_zones(gdf, country)
 
 
 def match_stations_to_zones(stations_gdf: gpd.GeoDataFrame, zones_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
@@ -233,26 +253,46 @@ def match_stations_to_zones(stations_gdf: gpd.GeoDataFrame, zones_gdf: gpd.GeoDa
     return joined.drop(columns='index_right')
 
 
-def match_municipality_to_zones(zones_gdf: gpd.GeoDataFrame, municipality_polygon) -> list:
+def match_municipality_to_zones(zones_gdf: gpd.GeoDataFrame, municipality_polygon,
+                                min_share: float = 0.0) -> list:
     """
     Zones overlapping `municipality_polygon` - intersects, not within/covers,
     since a municipality can straddle a zone boundary (e.g. Barcelona spans
     ZON_ES0901 and ZON_ES0902 - verified 2026-07). Both geometries must be
     in EPSG:4326 (GADM's native CRS).
+
+    With `min_share`, a zone must also cover that share of the municipality;
+    if none does, the one covering most of it is used.
     """
-    return zones_gdf.loc[zones_gdf.intersects(municipality_polygon), 'zone_id'].tolist()
+    hits = zones_gdf[zones_gdf.intersects(municipality_polygon)]
+    if not min_share or len(hits) < 2:
+        return hits['zone_id'].tolist()
+    # A ratio of areas, so it can be taken in degrees at this scale.
+    share = pd.Series(
+        [g.intersection(municipality_polygon).area for g in hits.geometry], index=hits.index
+    ) / municipality_polygon.area
+    keep = share >= min_share
+    if not keep.any():
+        keep = share == share.max()
+    return hits.loc[keep, 'zone_id'].tolist()
 
 
 def fetch_eea_measurements(country: str, pollutant: str, year: int, data_dir: Path,
-                            dataset: int = DATASET_UTD) -> pd.DataFrame:
+                            dataset: int = None) -> pd.DataFrame:
     """
     Hourly measurements for every `country` station reporting `pollutant`,
-    for `year`, from EEA's E2a (unverified) dataset by default.
+    for `year`. With no `dataset`, EEA's verified data is used, or the
+    up-to-date (unverified) feed if the verified set has nothing for that
+    year yet. The up-to-date feed only keeps recent data: by 2026-12 it held
+    2026 only, so it returns nothing for 2025.
 
     Cached to disk per country/pollutant/year/dataset - this is a slow call
     (one HTTP GET per station-sampling-point; hundreds for Spain), so
     callers should fetch once per country/pollutant/year and reuse across
-    the municipality loop rather than re-fetching per municipality.
+    the municipality loop rather than re-fetching per municipality. A cached
+    file from either dataset is used before anything is downloaded. Empty
+    results are never cached, and a file that cannot be downloaded raises
+    rather than leaving a partial cache behind.
 
     Returns columns: Samplingpoint, Start (hourly timestamp), Value - already
     filtered to Validity > 0 (EEA's observationvalidity vocabulary: 1-4 are
@@ -261,10 +301,27 @@ def fetch_eea_measurements(country: str, pollutant: str, year: int, data_dir: Pa
     data_dir = Path(data_dir)
     data_dir.mkdir(exist_ok=True, parents=True)
     safe_pollutant = pollutant.replace('.', '')
-    cache = data_dir / f'eea_measurements_{country}_{safe_pollutant}_{year}_ds{dataset}.parquet'
-    if cache.exists():
-        return pd.read_parquet(cache)
+    datasets = (DATASET_VERIFIED, DATASET_UTD) if dataset is None else (dataset,)
+    caches = {
+        ds: data_dir / f'eea_measurements_{country}_{safe_pollutant}_{year}_ds{ds}.parquet'
+        for ds in datasets
+    }
 
+    for ds in datasets:
+        if caches[ds].exists():
+            cached = pd.read_parquet(caches[ds])
+            if not cached.empty:
+                return cached
+
+    for ds in datasets:
+        result = _download_eea_measurements(country, pollutant, year, ds)
+        if not result.empty:
+            result.to_parquet(caches[ds])
+            return result
+    return result
+
+
+def _download_eea_measurements(country: str, pollutant: str, year: int, dataset: int) -> pd.DataFrame:
     resp = requests.post(
         f'{EEA_API_BASE}ParquetFile/urls',
         json={
@@ -284,19 +341,30 @@ def fetch_eea_measurements(country: str, pollutant: str, year: int, data_dir: Pa
 
     frames = []
     for url in urls:
-        r = requests.get(url, timeout=120)
-        if r.status_code != 200:
-            continue
-        df = pd.read_parquet(io.BytesIO(r.content), columns=['Samplingpoint', 'Start', 'Value', 'Validity'])
+        content = _download_with_retries(url)
+        df = pd.read_parquet(io.BytesIO(content), columns=['Samplingpoint', 'Start', 'Value', 'Validity'])
         df = df[(df['Validity'] > 0) & (df['Start'].dt.year == year)]
-        frames.append(df[['Samplingpoint', 'Start', 'Value']])
+        if not df.empty:
+            frames.append(df[['Samplingpoint', 'Start', 'Value']])
 
-    result = (
+    return (
         pd.concat(frames, ignore_index=True) if frames
         else pd.DataFrame(columns=['Samplingpoint', 'Start', 'Value'])
     )
-    result.to_parquet(cache)
-    return result
+
+
+def _download_with_retries(url: str, attempts: int = 5) -> bytes:
+    # Waits 2, 4, 8, 16 s between tries: a passing DNS or network failure should
+    # not throw away a pollutant's whole download.
+    for attempt in range(1, attempts + 1):
+        try:
+            r = requests.get(url, timeout=120)
+            r.raise_for_status()
+            return r.content
+        except requests.RequestException:
+            if attempt == attempts:
+                raise
+            time.sleep(2 ** attempt)
 
 
 def compute_daily_means(hourly_df: pd.DataFrame) -> pd.DataFrame:

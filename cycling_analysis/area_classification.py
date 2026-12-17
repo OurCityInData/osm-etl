@@ -213,6 +213,9 @@ COUNTRY_CYCLING_CONFIG: dict = {
     # TODO: no documented layer-3/maxspeed default rule for Denmark in this
     # repo - verify before adding.
     'denmark': CyclingLegalConfig(),
+    # TODO: no Portuguese layer-3/maxspeed default rule has been checked -
+    # verify before adding; do not copy Spain's 30 km/h rule.
+    'portugal': CyclingLegalConfig(),
 }
 
 # country -> GADM muni_col value -> override config. Empty for now: the
