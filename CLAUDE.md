@@ -38,6 +38,17 @@ python scripts/compare_vs_bikeneat.py --city barcelona
 python scripts/country_analysis.py --country spain --regions Cataluña
 ```
 
+## Portugal (mainland)
+
+`python scripts/country_analysis.py --country portugal --regions Faro` (a region is a district; 18 mainland
+districts, Azores and Madeira are not configured). Uses one country-wide PBF, GADM level 2, EPSG:32629 and the
+default legal config (no Portuguese rule has been checked). **Population** comes from `population` tags on OSM's
+admin_level=7 boundaries, joined on `ref:ine` = GADM `CC_2` (`osm_population.py`): mostly the 2021 census, 11
+municipalities tagged 2011. WorldPop was unreachable. Names are GADM's (spaces stripped).
+Lisbon city exceeds the default 30,000-segment limit and is skipped unless run with `--max-segments 80000`.
+
+Air-quality columns are blank.
+
 ## Git workflow
 
 - Repo lives at `github.com/OurCityInData/cycling-analysis` (org-owned, not a personal account). `main` is branch-protected: no direct pushes, PRs required.

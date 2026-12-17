@@ -69,6 +69,10 @@ from .population import (
     fetch_population_raster,
 )
 from .ine import fetch_ine_population, match_ine_to_gadm
+from .osm_population import (
+    match_osm_population,
+    read_osm_population,
+)
 from .municipalities import EXTRA_COLUMNS, apply_ine_names, merge_municipality_pieces
 
 # pollution.py is Spain-only for now (see CLAUDE.md's Known gaps) - every
@@ -81,6 +85,10 @@ POLLUTION_COUNTRIES = {'spain': 'ES'}
 # module docstring for why this can't just be "the population source" for
 # all 5 countries the way population.py's docstring originally described.
 INE_POPULATION_COUNTRIES = {'spain'}
+
+# Portugal reads population from the municipality boundaries in its OSM extract
+# (osm_population.py).
+OSM_POPULATION_COUNTRIES = {'portugal'}
 
 # ── Sub-region PBF sources ───────────────────────────────────────────────────
 # Each entry: (sub_region_name, geofabrik_url). sub_region_name must match the
@@ -160,15 +168,38 @@ REGIONS = {
         ('Sjælland',    'https://download.geofabrik.de/europe/denmark/sjaelland-latest.osm.pbf'),
         ('Hovedstaden', 'https://download.geofabrik.de/europe/denmark/hovedstaden-latest.osm.pbf'),
     ],
+    # Mainland districts only: Azores and Madeira need other UTM zones. Geofabrik
+    # has no Portuguese sub-regions, so URLs are None (see COUNTRY_PBFS).
+    'portugal': [
+        ('Aveiro', None),
+        ('Beja', None),
+        ('Braga', None),
+        ('Bragança', None),
+        ('Castelo Branco', None),
+        ('Coimbra', None),
+        ('Évora', None),
+        ('Faro', None),
+        ('Guarda', None),
+        ('Leiria', None),
+        ('Lisboa', None),
+        ('Portalegre', None),
+        ('Porto', None),
+        ('Santarém', None),
+        ('Setúbal', None),
+        ('Viana do Castelo', None),
+        ('Vila Real', None),
+        ('Viseu', None),
+    ],
 }
 
 COUNTRY_PBFS = {
     'belgium': 'https://download.geofabrik.de/europe/belgium-latest.osm.pbf',
+    'portugal': 'https://download.geofabrik.de/europe/portugal-latest.osm.pbf',
 }
 
 GADM_CODES = {
     'spain': 'ESP', 'netherlands': 'NLD', 'germany': 'DEU',
-    'belgium': 'BEL', 'denmark': 'DNK',
+    'belgium': 'BEL', 'denmark': 'DNK', 'portugal': 'PRT',
 }
 
 GADM_CONFIG = {
@@ -177,6 +208,7 @@ GADM_CONFIG = {
     'germany':     {'level': 2, 'province_col': 'NAME_1', 'muni_col': 'NAME_2'},
     'belgium':     {'level': 4, 'province_col': 'NAME_2', 'muni_col': 'NAME_4'},
     'denmark':     {'level': 2, 'province_col': 'NAME_1', 'muni_col': 'NAME_2'},
+    'portugal':    {'level': 2, 'province_col': 'NAME_1', 'muni_col': 'NAME_2'},  # NAME_1 = district
 }
 
 # UTM zone per country. EPSG:32631 covers Spain/Netherlands/Belgium/France;
@@ -205,6 +237,7 @@ def population_size_bucket(population: pd.Series) -> pd.Series:
 UTM_CRS_BY_COUNTRY = {
     'spain': 'EPSG:32631', 'netherlands': 'EPSG:32631',
     'belgium': 'EPSG:32631', 'germany': 'EPSG:32632', 'denmark': 'EPSG:32632',
+    'portugal': 'EPSG:32629',  # mainland
 }
 
 MAX_SEGMENTS = 30_000
@@ -515,6 +548,12 @@ def run_country_analysis(country, filter_regions=None, data_dir=Path('data'),
         print(f'Fetching INE population data ({population_year}) ...')
         ine_df = fetch_ine_population(population_year, data_dir)
         municipalities_gdf = match_ine_to_gadm(municipalities_gdf, ine_df)
+    elif country in OSM_POPULATION_COUNTRIES:
+        if not country_pbf_path.exists():
+            print(f'Downloading {country_pbf_path.name} ...')
+            download_pbf(COUNTRY_PBFS[country], country_pbf_path)
+        print('Reading population from the OSM municipality boundaries ...')
+        municipalities_gdf = match_osm_population(municipalities_gdf, read_osm_population(country_pbf_path))
     else:
         print('Fetching WorldPop population raster ...')
         population_raster_path = fetch_population_raster(GADM_CODES[country], data_dir)
