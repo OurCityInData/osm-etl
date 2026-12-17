@@ -36,7 +36,13 @@ python scripts/compare_vs_bikeneat.py --city barcelona
 
 # Country-level screening (resumable — safe to Ctrl-C and re-run)
 python scripts/country_analysis.py --country spain --regions Cataluña
+
+# Neighbouring-municipality pairs by INE code (needs osmium on PATH and the
+# regional PBFs in data/) -> output/spain_municipality_neighbors.csv
+python scripts/build_neighbors.py
 ```
+
+`build_neighbors.py` takes its boundaries from OSM (`admin_level=8`, `ine:municipio`), **not** GADM, whose shapes are wrong for some Spanish municipalities. Neighbours share more than 50 m of border; each pair is listed in both directions. Read both columns as text (leading zeros). Some codes have no row in the pipeline's outputs (e.g. municipalities GADM lacks), and regions without a PBF in `data/` are not covered.
 
 ## Git workflow
 
