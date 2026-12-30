@@ -11,7 +11,10 @@ import re
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
+
+from .municipalities import GADM_NAME_COL, NAME_SOURCE_COL
 
 _ESCAPE = re.compile(r'%([0-9a-fA-F]+)%')
 
@@ -57,4 +60,26 @@ def match_osm_population(gdf, osm_population: pd.DataFrame, code_col: str = 'CC_
     print(f'Population matched for {len(out) - len(missing)} of {len(out)} municipalities.')
     if len(missing):
         print(f'   No population for {code_col}: {sorted(missing[code_col].astype(str))}')
+    return out
+
+
+def apply_osm_names(summary: pd.DataFrame, gdf, osm_population: pd.DataFrame,
+                    gid_col: str, code_col: str = 'CC_2') -> pd.DataFrame:
+    """
+    GADM strips the spaces from Portuguese names ('VilaNovadeGaia'). Replace
+    `Municipality` with OSM's name, joined by the same municipality code as the
+    population, and add that code as `INE code` (the webapp needs it for the map
+    and the district filter). The GADM name is kept in `Municipality (GADM name)`
+    and `Name source` records 'osm' or 'gadm', as apply_ine_names does for Spain.
+    Returns a copy; a row with no OSM name keeps GADM's.
+    """
+    out = summary.copy()
+    codes = out['GADM ID'].map(gdf.set_index(gid_col)[code_col])
+    codes = codes.where(codes.astype(str).str.fullmatch(r'\d{4}'))
+    osm_name = codes.map(osm_population.dropna(subset=['name']).set_index('code')['name'])
+    has_name = osm_name.notna()
+    out['INE code'] = codes
+    out[GADM_NAME_COL] = out['Municipality']
+    out.loc[has_name, 'Municipality'] = osm_name[has_name]
+    out[NAME_SOURCE_COL] = np.where(has_name, 'osm', 'gadm')
     return out

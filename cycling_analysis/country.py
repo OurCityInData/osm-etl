@@ -71,6 +71,7 @@ from .population import (
 )
 from .ine import fetch_ine_population, match_ine_to_gadm
 from .osm_population import (
+    apply_osm_names,
     match_osm_population,
     read_osm_population,
 )
@@ -560,7 +561,8 @@ def run_country_analysis(country, filter_regions=None, data_dir=Path('data'),
             print(f'Downloading {country_pbf_path.name} ...')
             download_pbf(COUNTRY_PBFS[country], country_pbf_path)
         print('Reading population from the OSM municipality boundaries ...')
-        municipalities_gdf = match_osm_population(municipalities_gdf, read_osm_population(country_pbf_path))
+        osm_df = read_osm_population(country_pbf_path)
+        municipalities_gdf = match_osm_population(municipalities_gdf, osm_df)
     else:
         print('Fetching WorldPop population raster ...')
         population_raster_path = fetch_population_raster(GADM_CODES[country], data_dir)
@@ -867,6 +869,12 @@ def run_country_analysis(country, filter_regions=None, data_dir=Path('data'),
         n_fixed = int((summary['Name source'] == 'ine').sum())
         print(f'Municipality names: {n_fixed} of {len(summary)} taken from INE '
               f'({len(summary) - n_fixed} keep the GADM name - no INE match).')
+    elif country in OSM_POPULATION_COUNTRIES:
+        # Same problem in Portugal; OSM has the names spelled properly.
+        summary = apply_osm_names(summary, municipalities_gdf, osm_df, gid_col=gid_col)
+        n_fixed = int((summary['Name source'] == 'osm').sum())
+        print(f'Municipality names: {n_fixed} of {len(summary)} taken from OSM '
+              f'({len(summary) - n_fixed} keep the GADM name).')
 
     summary.insert(6, 'Population size bucket', population_size_bucket(summary['Population']))
     summary.insert(7, 'Extended Cycling Path km', summary[EXTENDED_PATH_CATEGORIES].sum(axis=1).round(1))
